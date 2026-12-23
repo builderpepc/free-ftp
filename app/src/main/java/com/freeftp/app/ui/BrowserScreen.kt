@@ -96,8 +96,12 @@ fun BrowserScreen(
     var showActions by remember { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let { viewModel.upload(context, it) }
+    // Multi-select: picking one file at a time made uploading a folder's worth of
+    // photos a one-by-one chore.
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.upload(context, uris)
     }
 
     // Back walks up the remote tree and only leaves the server once there is nowhere
@@ -540,19 +544,33 @@ private fun SelectionBar(
  */
 @Composable
 private fun BulkConfirmDialog(pending: PendingBulkAction, viewModel: BrowserViewModel) {
-    val downloading = pending.kind == PendingBulkAction.Kind.DOWNLOAD
+    val kind = pending.kind
     val items = "${pending.fileCount} " + if (pending.fileCount == 1) "item" else "items"
+    val title = when (kind) {
+        PendingBulkAction.Kind.DOWNLOAD -> "Download $items?"
+        PendingBulkAction.Kind.UPLOAD -> "Upload $items?"
+        PendingBulkAction.Kind.DELETE -> "Delete $items?"
+    }
+    val action = when (kind) {
+        PendingBulkAction.Kind.DOWNLOAD -> "Download"
+        PendingBulkAction.Kind.UPLOAD -> "Upload"
+        PendingBulkAction.Kind.DELETE -> "Delete"
+    }
     AlertDialog(
         onDismissRequest = viewModel::dismissBulk,
-        title = { Text(if (downloading) "Download $items?" else "Delete $items?") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (downloading) {
-                        "This will transfer $items totalling ${formatSize(pending.totalBytes)}."
-                    } else {
-                        "This permanently deletes $items on the server, including everything " +
-                            "inside any folders. It cannot be undone."
+                    when (kind) {
+                        PendingBulkAction.Kind.DOWNLOAD ->
+                            "This will transfer $items totalling ${formatSize(pending.totalBytes)}."
+                        PendingBulkAction.Kind.UPLOAD ->
+                            "This will send $items totalling ${formatSize(pending.totalBytes)} " +
+                                "to the server."
+                        PendingBulkAction.Kind.DELETE ->
+                            "This permanently deletes $items on the server, including everything " +
+                                "inside any folders. It cannot be undone."
                     },
                     modifier = Modifier.testTag("bulk-detail"),
                 )
@@ -570,7 +588,7 @@ private fun BulkConfirmDialog(pending: PendingBulkAction, viewModel: BrowserView
             TextButton(
                 onClick = viewModel::confirmBulk,
                 modifier = Modifier.testTag("bulk-confirm"),
-            ) { Text(if (downloading) "Download" else "Delete") }
+            ) { Text(action) }
         },
         dismissButton = { TextButton(onClick = viewModel::dismissBulk) { Text("Cancel") } },
     )

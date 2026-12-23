@@ -1,0 +1,6 @@
+* Upload several files at once: the picker now allows a multi-file selection,
+  and a large batch is confirmed before it starts.
+* Uploads stream straight from the picked files instead of being copied into the
+  cache first, so a big selection no longer needs room for a second copy.
+* A connection the server has quietly dropped is now detected and replaced
+  rather than reused, which previously failed every transfer after an idle spell.

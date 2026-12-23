@@ -4,6 +4,7 @@ import com.freeftp.core.AuthenticationException
 import com.freeftp.core.Credentials
 import com.freeftp.core.NotADirectoryException
 import com.freeftp.core.PermissionDeniedException
+import com.freeftp.core.RemoteException
 import com.freeftp.core.Protocol
 import com.freeftp.core.RemoteFileNotFoundException
 import com.freeftp.core.ServerProfile
@@ -184,6 +185,34 @@ class FtpConnectionTest {
             it.connect()
             val failure = assertThrows<UnsupportedFeatureException> { it.setPermissions("/perms.txt", 0b110_100_000) }
             assertTrue(failure.message!!.isNotBlank())
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    fun `a connection the server has dropped is not handed out as a live one`() {
+        // A socket whose peer has gone still answers isConnected with true until
+        // something is written to it. If the client keeps such a connection, every later
+        // operation fails with "broken pipe" and no retry can ever clear it — which is
+        // what a queue of uploads hits after the server times the session out.
+        val port = freePort()
+        root.resolve("before.txt").writeBytes("x".toByteArray())
+        server = EmbeddedFtpServer(root, fixedPort = port).start()
+
+        FtpRemoteClient(profile(port)).use { client ->
+            client.connect()
+            assertEquals(listOf("before.txt"), client.list("/").map { it.name })
+
+            server?.close()
+            assertThrows<RemoteException> { client.list("/") }
+            assertFalse(
+                client.isConnected,
+                "a dead connection must report itself closed so the caller reconnects",
+            )
+
+            server = EmbeddedFtpServer(root, fixedPort = port).start()
+            client.connect()
+            assertEquals(listOf("before.txt"), client.list("/").map { it.name })
         }
     }
 

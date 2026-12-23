@@ -36,6 +36,8 @@ class SessionHolder(private val hostKeys: HostKeyStore) {
 
     private var browseClient: RemoteClient? = null
     private var transferClient: RemoteClient? = null
+    private var browseLastUsed = 0L
+    private var transferLastUsed = 0L
 
     val transfers: TransferManager = TransferManager(
         scope = scope,
@@ -51,13 +53,15 @@ class SessionHolder(private val hostKeys: HostKeyStore) {
         val fresh = newClient(profile, trustNewHostKey)
         fresh.connect()
         browseClient = fresh
+        browseLastUsed = System.currentTimeMillis()
         _profile.value = profile
     }
 
     /** Runs [block] against the browsing connection, one caller at a time. */
     suspend fun <T> withClient(block: (RemoteClient) -> T): T = browseMutex.withLock {
         val active = browseClient ?: error("Not connected")
-        if (!active.isConnected) active.connect()
+        if (!isUsable(active, browseLastUsed)) active.connect()
+        browseLastUsed = System.currentTimeMillis()
         block(active)
     }
 
@@ -73,12 +77,32 @@ class SessionHolder(private val hostKeys: HostKeyStore) {
 
     private suspend fun transferClient(): RemoteClient = transferMutex.withLock {
         val profile = _profile.value ?: error("Not connected")
-        transferClient?.takeIf { it.isConnected }?.let { return it }
+        transferClient?.takeIf { isUsable(it, transferLastUsed) }?.let {
+            transferLastUsed = System.currentTimeMillis()
+            return it
+        }
+        runCatching { transferClient?.disconnect() }
         // A transfer connection reuses the host key already accepted for this session.
         newClient(profile, trustNewHostKey = true).also {
             it.connect()
             transferClient = it
+            transferLastUsed = System.currentTimeMillis()
         }
+    }
+
+    /**
+     * Whether a connection can be trusted without trying it first.
+     *
+     * `isConnected` only reports what the local socket believes, and a server that has
+     * timed the session out leaves it believing the wrong thing. After a spell of
+     * inactivity — long enough for a server to have given up, short enough not to
+     * matter mid-batch — the connection is asked a cheap question instead, so the cost
+     * of a stale session is one extra round trip rather than a failed transfer.
+     */
+    private fun isUsable(client: RemoteClient, lastUsed: Long): Boolean {
+        if (!client.isConnected) return false
+        if (System.currentTimeMillis() - lastUsed < LIVENESS_PROBE_AFTER_MILLIS) return true
+        return runCatching { client.workingDirectory() }.isSuccess
     }
 
     private fun newClient(profile: ServerProfile, trustNewHostKey: Boolean): RemoteClient =
@@ -91,6 +115,11 @@ class SessionHolder(private val hostKeys: HostKeyStore) {
 
             else -> FtpRemoteClient(profile)
         }
+
+    private companion object {
+        /** Idle time after which a connection is probed rather than trusted. */
+        const val LIVENESS_PROBE_AFTER_MILLIS = 15_000L
+    }
 
     private fun closeAll() {
         runCatching { browseClient?.disconnect() }

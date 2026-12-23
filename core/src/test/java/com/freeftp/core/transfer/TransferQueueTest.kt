@@ -10,6 +10,7 @@ import com.freeftp.core.testing.randomBytes
 import org.junit.jupiter.api.Assertions.assertFalse
 import com.freeftp.core.testing.sha256
 import java.io.File
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.readBytes
@@ -135,10 +136,27 @@ class TransferQueueTest {
         drain()
         watcher.cancel()
 
-        assertEquals(
-            listOf(TransferState.QUEUED, TransferState.RUNNING, TransferState.COMPLETED),
-            observed,
+        // transfers is a StateFlow, which conflates: if the worker dequeues before the
+        // collector is resumed, QUEUED is legitimately never seen. What the queue does
+        // promise is that an item only ever moves forward, and settles on COMPLETED.
+        val forward = listOf(
+            TransferState.QUEUED,
+            TransferState.RUNNING,
+            TransferState.COMPLETED,
         )
+        assertTrue(observed.isNotEmpty(), "the collector saw nothing at all")
+        assertTrue(
+            observed.all { it in forward },
+            "a successful transfer entered an unexpected state: $observed",
+        )
+        assertEquals(observed.distinct(), observed, "a state was entered twice: $observed")
+        assertEquals(
+            observed.sortedBy(forward::indexOf),
+            observed,
+            "the states went backwards: $observed",
+        )
+        assertEquals(TransferState.COMPLETED, observed.last())
+        assertTrue(TransferState.RUNNING in observed, "the transfer never appeared to run")
     }
 
     @Test
@@ -355,6 +373,33 @@ class TransferQueueTest {
 
         assertEquals(TransferState.COMPLETED, manager.transfers.value.single().state)
         assertEquals(sha256(bytes), sha256(serverRoot.resolve("resumed-upload.bin").readBytes()))
+    }
+
+    @Test
+    @Timeout(240)
+    fun `a batch of uploads all arrive intact`() {
+        // Bulk upload enqueues many sources at once against one connection. Each has to
+        // get its own bytes to its own path: a shared stream or a reused handle shows up
+        // here as files that are swapped, truncated or empty.
+        val payloads = (0 until 12).associate { index ->
+            "batch-%02d.bin".format(index) to randomBytes(40_000 + index * 2_000, seed = 100 + index)
+        }
+        manager.enqueueAll(
+            payloads.entries.mapIndexed { index, entry -> upload("b$index", entry.key, entry.value) }
+        )
+        drain()
+
+        val statuses = manager.transfers.value
+        assertEquals(payloads.size, statuses.size)
+        assertTrue(
+            statuses.all { it.state == TransferState.COMPLETED },
+            "not every upload finished: ${statuses.map { it.request.displayName to it.state }}",
+        )
+        payloads.forEach { (name, bytes) ->
+            val landed = serverRoot.resolve(name)
+            assertTrue(Files.exists(landed), "$name never arrived")
+            assertEquals(sha256(bytes), sha256(landed.readBytes()), "$name arrived corrupted")
+        }
     }
 
     @Test  // in the upload direction

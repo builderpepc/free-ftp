@@ -9,7 +9,7 @@ holds is `INTERNET`, and the only host it ever contacts is the one you typed in.
 - Browse, download, upload, rename, delete, create folders
 - Configurable per-server start folder
 - In-app text viewer
-- Folder downloads and multi-select
+- Folder downloads, and multi-select for both download and upload
 - Transfer queue UI with pause/resume and cancel abilities
 - Configurable downloads directory; full storage permissions not needed
 - Standard security features found in other popular FTP clients

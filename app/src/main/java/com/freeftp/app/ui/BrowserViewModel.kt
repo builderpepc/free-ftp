@@ -12,10 +12,9 @@ import com.freeftp.core.bulk.BulkTransferPolicy
 import com.freeftp.core.bulk.RemoteTreeScan
 import com.freeftp.core.bulk.ScannedFile
 import com.freeftp.core.bulk.scanForDownload
-import com.freeftp.core.transfer.FileTarget
+import com.freeftp.app.storage.ContentUriTarget
 import com.freeftp.core.transfer.TransferDirection
 import com.freeftp.core.transfer.TransferRequest
-import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,8 +31,9 @@ data class PendingBulkAction(
     val truncated: Boolean,
     val scan: RemoteTreeScan? = null,
     val entries: List<RemoteFile> = emptyList(),
+    val uploads: List<TransferRequest> = emptyList(),
 ) {
-    enum class Kind { DOWNLOAD, DELETE }
+    enum class Kind { DOWNLOAD, UPLOAD, DELETE }
 }
 
 data class BrowserState(
@@ -190,6 +190,7 @@ class BrowserViewModel(private val container: AppContainer) : ViewModel() {
         _state.value = _state.value.copy(pendingBulk = null)
         when (pending.kind) {
             PendingBulkAction.Kind.DOWNLOAD -> pending.scan?.let { enqueue(it.files) }
+            PendingBulkAction.Kind.UPLOAD -> enqueueUploads(pending.uploads)
             PendingBulkAction.Kind.DELETE -> deleteNow(pending.entries)
         }
     }
@@ -283,37 +284,64 @@ class BrowserViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     /**
-     * Queues an upload of a document the user picked.
+     * Queues an upload of every document the user picked.
      *
-     * The content is copied into the cache first: a `content://` URI is not a file, and
-     * the transfer may still be queued long after the picker's permission grant lapses.
+     * Each one streams out of its content provider as the transfer runs, so selecting a
+     * large batch costs nothing up front. Like a bulk download, an unusually big
+     * selection is confirmed before anything moves.
      */
-    fun upload(context: Context, uri: Uri) {
+    fun upload(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        _state.value = _state.value.copy(busyMessage = "Reading the selection…", error = null)
         viewModelScope.launch {
-            val staged = runCatching {
+            runCatching {
                 withContext(Dispatchers.IO) {
-                    val name = displayName(context, uri)
-                    val target = File(context.cacheDir, "uploads/$name").apply { parentFile?.mkdirs() }
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use(input::copyTo)
-                    } ?: error("Could not read the selected file")
-                    target
-                }
-            }
-            staged
-                .onSuccess { file ->
-                    container.session.transfers.enqueue(
+                    uris.map { uri ->
+                        val target = ContentUriTarget.of(context, uri)
                         TransferRequest(
                             id = UUID.randomUUID().toString(),
                             direction = TransferDirection.UPLOAD,
-                            remotePath = RemotePath.join(_state.value.path, file.name),
-                            target = FileTarget(file),
+                            remotePath = RemotePath.join(_state.value.path, target.name),
+                            target = target,
                         )
-                    )
-                    _state.value = _state.value.copy(notice = "Uploading ${file.name}")
+                    }
                 }
-                .onFailure { _state.value = _state.value.copy(error = it.message) }
+            }
+                .onSuccess { requests ->
+                    _state.value = _state.value.copy(busyMessage = null)
+                    val totalBytes = requests.sumOf { it.target.size() }
+                    if (BulkTransferPolicy.needsConfirmation(requests.size, totalBytes)) {
+                        _state.value = _state.value.copy(
+                            pendingBulk = PendingBulkAction(
+                                kind = PendingBulkAction.Kind.UPLOAD,
+                                fileCount = requests.size,
+                                totalBytes = totalBytes,
+                                truncated = false,
+                                uploads = requests,
+                            )
+                        )
+                    } else {
+                        enqueueUploads(requests)
+                    }
+                }
+                .onFailure {
+                    _state.value = _state.value.copy(
+                        busyMessage = null,
+                        error = it.message ?: "Could not read the selected files",
+                    )
+                }
         }
+    }
+
+    private fun enqueueUploads(requests: List<TransferRequest>) {
+        container.session.transfers.enqueueAll(requests)
+        _state.value = _state.value.copy(
+            notice = if (requests.size == 1) {
+                "Uploading ${requests.single().target.name}"
+            } else {
+                "Uploading ${requests.size} files"
+            },
+        )
     }
 
     /**
@@ -367,16 +395,6 @@ class BrowserViewModel(private val container: AppContainer) : ViewModel() {
                     _state.value = _state.value.copy(loading = false, error = it.message ?: "Failed")
                 }
         }
-    }
-
-    private fun displayName(context: Context, uri: Uri): String {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-            if (index >= 0 && cursor.moveToFirst()) {
-                cursor.getString(index)?.takeIf { it.isNotBlank() }?.let { return it }
-            }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

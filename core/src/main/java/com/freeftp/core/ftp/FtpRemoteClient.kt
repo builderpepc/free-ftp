@@ -397,9 +397,7 @@ class FtpRemoteClient(private val profile: ServerProfile) : RemoteClient {
      */
     private fun abandonConnection(stream: Closeable) {
         runCatching { stream.close() }
-        val c = ftp
-        ftp = null
-        runCatching { c?.disconnect() }
+        discardConnection()
     }
 
     private fun completeOrThrow(path: String) {
@@ -419,10 +417,24 @@ class FtpRemoteClient(private val profile: ServerProfile) : RemoteClient {
         } catch (e: RemoteException) {
             throw e
         } catch (e: SSLException) {
+            // The channel is no longer trustworthy, so it must not be reused.
+            discardConnection()
             throw TlsException("TLS error talking to ${profile.host}: ${e.message}", e)
         } catch (e: IOException) {
+            // A socket whose peer has gone still reports itself connected until
+            // something is written to it. Left in place it would be handed out as a live
+            // connection again and again, turning one dropped channel into an unbroken
+            // run of "broken pipe" failures that no retry could clear.
+            discardConnection()
             throw TransportException("Connection to ${profile.host} failed: ${e.message}", e)
         }
+
+    /** Closes and forgets the control connection so the next call reconnects. */
+    private fun discardConnection() {
+        val c = ftp
+        ftp = null
+        runCatching { c?.disconnect() }
+    }
 
     private fun mapConnectFailure(e: Exception): RemoteException = when (e) {
         // A rejected certificate is the single most common FTPS setup problem, and the
